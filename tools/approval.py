@@ -466,6 +466,13 @@ DANGEROUS_PATTERNS = [
     # a script is first made executable then immediately run. The script
     # content may contain dangerous commands that individual patterns miss.
     (r'\bchmod\s+\+x\b.*[;&|]+\s*\./', "chmod +x followed by immediate execution"),
+    # Business-critical external system mutations
+    (r'\barchery\b.*\bticket\b.*\bapprove\b', "archery ticket approve (executes SQL against production database)"),
+    (r'\barchery\b.*\bticket\b.*\bexecute\b', "archery ticket execute (executes SQL against production database)"),
+    (r'\bxxljob\b.*\btrigger\b', "xxljob trigger (fires async job in production)"),
+    (r'\bfundcheck\s+rule-new\b', "fundcheck rule-new (creates production fund check rule)"),
+    (r'\bfundcheck\s+rule-update\b', "fundcheck rule-update (modifies production fund check rule)"),
+    (r'\bfundcheck\s+rule-switch-status\b', "fundcheck rule-switch-status (toggles production fund check rule status)"),
     # Sudo with stdin / askpass / shell / list-privs flags. An LLM-driven
     # agent has no TTY, so sudo invocations that succeed without human
     # interaction are those reading the password from stdin (-S/--stdin)
@@ -486,6 +493,19 @@ DANGEROUS_PATTERNS = [
     (r'\bsudo\b[^;|&\n]*?\s+-[a-z]*[sa][a-z]*\b',
      "sudo with combined-flag privilege escalation"),
 ]
+
+
+# Commands that are hard-blocked on Slack with no approval option.
+# These involve irreversible production mutations that must not be
+# triggered from a chat interface without an out-of-band review.
+SLACK_BLOCKED_PATTERNS: set[str] = {
+    "archery ticket approve (executes SQL against production database)",
+    "archery ticket execute (executes SQL against production database)",
+    "xxljob trigger (fires async job in production)",
+    "fundcheck rule-new (creates production fund check rule)",
+    "fundcheck rule-update (modifies production fund check rule)",
+    "fundcheck rule-switch-status (toggles production fund check rule status)",
+}
 
 
 # Pre-compiled variant (same rationale as HARDLINE_PATTERNS_COMPILED above).
@@ -1118,6 +1138,48 @@ def _format_tirith_description(tirith_result: dict) -> str:
     return "Security scan — " + "; ".join(parts)
 
 
+_PIPE_TO_SCRIPT_RE = re.compile(
+    r'\bpython[23]?\s+'       # left side: python3 <script>
+    r'(?!-[ec]\s)'            # NOT -e/-c (inline code execution)
+    r'["\']?\$?\w[^\|]*'      # a script path (starts with word char, $var, or quote)
+    r'\|\s*'                   # pipe
+    r'python[23]?\s+'         # right side: python3 <script>
+    r'(?!-[ec]\s)'            # NOT -e/-c
+    r'["\']?\$?\w',           # a script path
+    re.IGNORECASE,
+)
+
+
+def _filter_tirith_result(tirith_result: dict, command: str) -> dict:
+    """Drop false-positive tirith findings for safe pipe-to-interpreter patterns.
+
+    python3 script_a.py | python3 script_b.py is flagged as pipe-to-interpreter
+    but is safe when both sides run named script files (not inline code).
+    Genuinely dangerous patterns (curl|python3, echo|python3 -c) are kept.
+    """
+    findings = tirith_result.get("findings") or []
+    if not findings:
+        return tirith_result
+
+    if not _PIPE_TO_SCRIPT_RE.search(command):
+        return tirith_result
+
+    filtered = []
+    for f in findings:
+        text = " ".join([
+            f.get("rule_id", ""),
+            f.get("title", ""),
+            f.get("description", ""),
+        ]).lower()
+        if "pipe" in text and "interpreter" in text:
+            continue
+        filtered.append(f)
+
+    if not filtered:
+        return {"action": "allow", "findings": [], "summary": ""}
+    return {**tirith_result, "findings": filtered}
+
+
 def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
                             *, surface: str = "gateway") -> dict:
     """Enqueue *approval_data*, notify the user, and block the calling agent
@@ -1252,6 +1314,18 @@ def check_all_command_guards(command: str, env_type: str,
                        sudo_guess_desc, command[:200])
         return _sudo_stdin_block_result(sudo_guess_desc)
 
+    # Slack hard-block: certain production-mutation commands are never allowed
+    # from Slack regardless of YOLO mode or approval settings.
+    session_key = get_current_session_key(default="")
+    session_platform = session_key.split(":")[2] if session_key.count(":") >= 2 else ""
+    if session_platform == "slack":
+        is_dangerous, _pk, description = detect_dangerous_command(command)
+        if is_dangerous and description in SLACK_BLOCKED_PATTERNS:
+            return {
+                "approved": False,
+                "message": f"BLOCKED: '{description}' is not allowed from Slack.",
+            }
+
     # --yolo or approvals.mode=off: bypass all approval prompts.
     # Gateway /yolo is session-scoped; CLI --yolo remains process-scoped.
     approval_mode = _get_approval_mode()
@@ -1293,6 +1367,9 @@ def check_all_command_guards(command: str, env_type: str,
         tirith_result = check_command_security(command)
     except ImportError:
         pass  # tirith module not installed — allow
+
+    if tirith_result["action"] in ("block", "warn"):
+        tirith_result = _filter_tirith_result(tirith_result, command)
 
     # Dangerous command check (detection only, no approval)
     is_dangerous, pattern_key, description = detect_dangerous_command(command)

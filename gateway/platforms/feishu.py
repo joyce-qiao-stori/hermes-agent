@@ -390,6 +390,8 @@ class FeishuAdapterSettings:
     ws_reconnect_interval: int = 120
     ws_ping_interval: Optional[int] = None
     ws_ping_timeout: Optional[int] = None
+    ws_disable_native_ping: bool = False
+    ws_lark_ping_interval: Optional[int] = None
     admins: frozenset[str] = frozenset()
     default_group_policy: str = ""
     group_rules: Dict[str, FeishuGroupRule] = field(default_factory=dict)
@@ -1290,24 +1292,42 @@ def _run_official_feishu_ws_client(ws_client: Any, adapter: Any) -> None:
     ws_client_module.loop = loop
     adapter._ws_thread_loop = loop
 
-    original_connect = ws_client_module.websockets.connect
+    original_ws_module = ws_client_module.websockets
     original_configure = getattr(ws_client, "_configure", None)
 
     def _apply_runtime_ws_overrides() -> None:
         try:
             setattr(ws_client, "_reconnect_nonce", adapter._ws_reconnect_nonce)
             setattr(ws_client, "_reconnect_interval", adapter._ws_reconnect_interval)
-            if adapter._ws_ping_interval is not None:
-                setattr(ws_client, "_ping_interval", adapter._ws_ping_interval)
+            # ws_lark_ping_interval controls the lark SDK's own application-layer ping.
+            # ws_ping_interval controls websockets library's TCP-level ping (if not disabled).
+            lark_ping = adapter._ws_lark_ping_interval if adapter._ws_lark_ping_interval is not None else adapter._ws_ping_interval
+            if lark_ping is not None:
+                setattr(ws_client, "_ping_interval", lark_ping)
         except Exception:
             logger.debug("[Feishu] Failed to apply websocket runtime overrides", exc_info=True)
 
-    def _connect_with_overrides(*args: Any, **kwargs: Any) -> Any:
-        if adapter._ws_ping_interval is not None and "ping_interval" not in kwargs:
-            kwargs["ping_interval"] = adapter._ws_ping_interval
-        if adapter._ws_ping_timeout is not None and "ping_timeout" not in kwargs:
-            kwargs["ping_timeout"] = adapter._ws_ping_timeout
-        return original_connect(*args, **kwargs)
+    class _FeishuWebsocketsProxy:
+        # Replaces ws_client_module.websockets so only lark SDK connections get feishu
+        # ping settings. The global websockets module is untouched — other platforms
+        # (e.g. Slack) that imported websockets directly are unaffected.
+        #
+        # connect() is a SYNCHRONOUS pass-through (matching the upstream behavior):
+        # websockets.connect() returns a Connect object that is both awaitable and an
+        # async context manager, so we must return it transparently rather than wrap
+        # it in an `async def` (which would only support `await`, breaking `async with`).
+        def __getattr__(self, name: str) -> Any:
+            return getattr(original_ws_module, name)
+
+        def connect(self, *args: Any, **kwargs: Any) -> Any:
+            if "ping_interval" not in kwargs:
+                if adapter._ws_disable_native_ping:
+                    kwargs["ping_interval"] = None
+                elif adapter._ws_ping_interval is not None:
+                    kwargs["ping_interval"] = adapter._ws_ping_interval
+            if adapter._ws_ping_timeout is not None and "ping_timeout" not in kwargs:
+                kwargs["ping_timeout"] = adapter._ws_ping_timeout
+            return original_ws_module.connect(*args, **kwargs)
 
     def _configure_with_overrides(conf: Any) -> Any:
         if original_configure is None:
@@ -1316,7 +1336,7 @@ def _run_official_feishu_ws_client(ws_client: Any, adapter: Any) -> None:
         _apply_runtime_ws_overrides()
         return result
 
-    ws_client_module.websockets.connect = _connect_with_overrides
+    ws_client_module.websockets = _FeishuWebsocketsProxy()
     if original_configure is not None:
         setattr(ws_client, "_configure", _configure_with_overrides)
     _apply_runtime_ws_overrides()
@@ -1325,7 +1345,7 @@ def _run_official_feishu_ws_client(ws_client: Any, adapter: Any) -> None:
     except Exception:
         pass
     finally:
-        ws_client_module.websockets.connect = original_connect
+        ws_client_module.websockets = original_ws_module
         if original_configure is not None:
             setattr(ws_client, "_configure", original_configure)
         pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
@@ -1566,6 +1586,13 @@ class FeishuAdapter(BasePlatformAdapter):
             ws_reconnect_interval=_coerce_required_int(extra.get("ws_reconnect_interval"), default=120, min_value=1),
             ws_ping_interval=_coerce_int(extra.get("ws_ping_interval"), default=None, min_value=1),
             ws_ping_timeout=_coerce_int(extra.get("ws_ping_timeout"), default=None, min_value=1),
+            ws_disable_native_ping=str(
+                extra.get("ws_disable_native_ping") or os.getenv("FEISHU_WS_DISABLE_NATIVE_PING", "")
+            ).strip().lower() in ("true", "1", "yes"),
+            ws_lark_ping_interval=_coerce_int(
+                extra.get("ws_lark_ping_interval") or os.getenv("FEISHU_WS_LARK_PING_INTERVAL"),
+                default=None, min_value=5,
+            ),
             admins=admins,
             default_group_policy=default_group_policy,
             group_rules=group_rules,
@@ -1603,6 +1630,8 @@ class FeishuAdapter(BasePlatformAdapter):
         self._ws_reconnect_interval = settings.ws_reconnect_interval
         self._ws_ping_interval = settings.ws_ping_interval
         self._ws_ping_timeout = settings.ws_ping_timeout
+        self._ws_disable_native_ping = settings.ws_disable_native_ping
+        self._ws_lark_ping_interval = settings.ws_lark_ping_interval
         self._allow_bots = settings.allow_bots
         self._require_mention = settings.require_mention
 
@@ -1865,12 +1894,16 @@ class FeishuAdapter(BasePlatformAdapter):
         self, chat_id: str, command: str, session_key: str,
         description: str = "dangerous command",
         metadata: Optional[Dict[str, Any]] = None,
+        user_id: Optional[str] = None,
     ) -> SendResult:
         """Send an interactive card with approval buttons.
 
         The buttons carry ``hermes_action`` in their value dict so that
         ``_handle_card_action_event`` can intercept them and call
         ``resolve_gateway_approval()`` to unblock the waiting agent thread.
+
+        If *user_id* (Feishu open_id) is provided, the card will @mention
+        the user so they receive a notification in group chats.
         """
         if not self._client:
             return SendResult(success=False, error="Not connected")
@@ -1887,6 +1920,7 @@ class FeishuAdapter(BasePlatformAdapter):
                     "value": {"hermes_action": action_name, "approval_id": approval_id},
                 }
 
+            mention_prefix = f'<at id="{user_id}"></at>\n' if user_id else ""
             card = {
                 "config": {"wide_screen_mode": True},
                 "header": {
@@ -1896,14 +1930,12 @@ class FeishuAdapter(BasePlatformAdapter):
                 "elements": [
                     {
                         "tag": "markdown",
-                        "content": f"```\n{cmd_preview}\n```\n**Reason:** {description}",
+                        "content": f"{mention_prefix}```\n{cmd_preview}\n```\n**Reason:** {description}",
                     },
                     {
                         "tag": "action",
                         "actions": [
-                            _btn("✅ Allow Once", "approve_once", "primary"),
-                            _btn("✅ Session", "approve_session"),
-                            _btn("✅ Always", "approve_always"),
+                            _btn("✅ Allow", "approve_once", "primary"),
                             _btn("❌ Deny", "deny", "danger"),
                         ],
                     },
@@ -1925,6 +1957,7 @@ class FeishuAdapter(BasePlatformAdapter):
                     "session_key": session_key,
                     "message_id": result.message_id or "",
                     "chat_id": chat_id,
+                    "user_id": user_id or "",
                 }
             return result
         except Exception as exc:
@@ -2017,6 +2050,30 @@ class FeishuAdapter(BasePlatformAdapter):
                 },
             ],
         }
+
+    async def _add_approval_reaction(self, message_id: str, emoji_type: str) -> None:
+        """Add an emoji reaction to the approval card message as click feedback."""
+        if not self._client or not message_id:
+            return
+        try:
+            from lark_oapi.api.im.v1 import (
+                CreateMessageReactionRequest,
+                CreateMessageReactionRequestBody,
+            )
+            body = (
+                CreateMessageReactionRequestBody.builder()
+                .reaction_type({"emoji_type": emoji_type})
+                .build()
+            )
+            request = (
+                CreateMessageReactionRequest.builder()
+                .message_id(message_id)
+                .request_body(body)
+                .build()
+            )
+            await asyncio.to_thread(self._client.im.v1.message_reaction.create, request)
+        except Exception:
+            logger.warning("[Feishu] Failed to add approval reaction to %s", message_id, exc_info=True)
 
     @staticmethod
     def _build_resolved_update_prompt_card(*, answer: str, user_name: str) -> Dict[str, Any]:
@@ -2614,6 +2671,17 @@ class FeishuAdapter(BasePlatformAdapter):
 
         user_name = self._get_cached_sender_name(open_id) or open_id
 
+        # 权限校验：若 approval 绑定了特定 user_id（命令中带 --feishu-user-id，
+        # 或 source.user_id 兜底），仅该用户可点。其他人点击静默拒绝，state 保留
+        # 等待正确的用户。
+        required_user = state.get("user_id") or ""
+        if required_user and open_id != required_user:
+            logger.info(
+                "[Feishu] Approval %s rejected: clicker %s != required %s",
+                approval_id, open_id, required_user,
+            )
+            return P2CardActionTriggerResponse() if P2CardActionTriggerResponse else None
+
         chat_context = getattr(event, "context", None)
         chat_id = str(getattr(chat_context, "open_chat_id", "") or "")
         if not self._submit_on_loop(
@@ -3072,7 +3140,11 @@ class FeishuAdapter(BasePlatformAdapter):
             if hint:
                 text = f"{hint}\n\n{text}" if text else hint
 
-        thread_id = getattr(message, "thread_id", None) or getattr(message, "root_id", None) or None
+        thread_id = (
+            getattr(message, "root_id", None)
+            or getattr(message, "thread_id", None)
+            or (message_id if chat_type != "p2p" else None)
+        )
         reply_to_message_id = (
             getattr(message, "parent_id", None)
             or getattr(message, "upper_message_id", None)
@@ -4131,10 +4203,10 @@ class FeishuAdapter(BasePlatformAdapter):
     # --- Mention detection ----------------------------------------------------
 
     def _mentions_self(self, message: Any) -> bool:
-        # @_all is Feishu's @everyone placeholder.
+        # @_all is Feishu's @everyone placeholder — ignore to avoid responding to broadcast messages.
         raw_content = getattr(message, "content", "") or ""
         if "@_all" in raw_content:
-            return True
+            return False
         mentions = getattr(message, "mentions", None) or []
         if mentions and self._message_mentions_bot(mentions):
             return True
@@ -4408,15 +4480,15 @@ class FeishuAdapter(BasePlatformAdapter):
         reply_to: Optional[str],
         metadata: Optional[Dict[str, Any]],
     ) -> Any:
-        effective_reply_to = reply_to
-        if not effective_reply_to and metadata and metadata.get("thread_id"):
-            effective_reply_to = metadata.get("reply_to_message_id")
-        reply_in_thread = bool((metadata or {}).get("thread_id"))
+        # 飞书进 thread 必须走 reply 接口 + reply_in_thread=True。
+        # reply_to 为空但 metadata["thread_id"] 存在时（tool 进度消息等），
+        # 用 thread_id 作为 reply 目标，确保消息留在 thread 内。
+        effective_reply_to = reply_to or (metadata or {}).get("thread_id") or None
         if effective_reply_to:
             body = self._build_reply_message_body(
                 content=payload,
                 msg_type=msg_type,
-                reply_in_thread=reply_in_thread,
+                reply_in_thread=True,
                 uuid_value=str(uuid.uuid4()),
             )
             request = self._build_reply_message_request(effective_reply_to, body)
