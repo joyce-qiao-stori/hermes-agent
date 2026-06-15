@@ -2674,13 +2674,25 @@ class FeishuAdapter(BasePlatformAdapter):
         # 权限校验：若 approval 绑定了特定 user_id（命令中带 --feishu-user-id，
         # 或 source.user_id 兜底），仅该用户可点。其他人点击静默拒绝，state 保留
         # 等待正确的用户。
+        #
+        # required_user 来自 source.user_id，而 source.user_id 在 _resolve_sender_profile
+        # 里优先使用 open_id。仍用点击者的全部已知 ID（open_id / user_id / union_id）
+        # 做集合比对，以兼容显式传入 tenant user_id 的旧调用或配置。
         required_user = state.get("user_id") or ""
-        if required_user and open_id != required_user:
-            logger.info(
-                "[Feishu] Approval %s rejected: clicker %s != required %s",
-                approval_id, open_id, required_user,
-            )
-            return P2CardActionTriggerResponse() if P2CardActionTriggerResponse else None
+        if required_user:
+            clicker_ids = {
+                i for i in (
+                    open_id,
+                    str(getattr(operator, "user_id", "") or ""),
+                    str(getattr(operator, "union_id", "") or ""),
+                ) if i
+            }
+            if required_user not in clicker_ids:
+                logger.info(
+                    "[Feishu] Approval %s rejected: clicker ids %s do not include required %s",
+                    approval_id, sorted(clicker_ids), required_user,
+                )
+                return P2CardActionTriggerResponse() if P2CardActionTriggerResponse else None
 
         chat_context = getattr(event, "context", None)
         chat_id = str(getattr(chat_context, "open_chat_id", "") or "")
@@ -3923,8 +3935,8 @@ class FeishuAdapter(BasePlatformAdapter):
         """Map Feishu's three-tier user IDs onto Hermes' SessionSource fields.
 
         Preference order for the primary ``user_id`` field:
-          1. user_id  (tenant-scoped, most stable — requires permission scope)
-          2. open_id  (app-scoped, always available — different per bot app)
+          1. open_id  (app-scoped, always available — used by Feishu events)
+          2. user_id  (tenant-scoped fallback — requires permission scope)
 
         ``user_id_alt`` carries the union_id (developer-scoped, stable across
         all apps by the same developer).  Session-key generation prefers
@@ -3934,8 +3946,8 @@ class FeishuAdapter(BasePlatformAdapter):
         open_id = getattr(sender_id, "open_id", None) or None
         user_id = getattr(sender_id, "user_id", None) or None
         union_id = getattr(sender_id, "union_id", None) or None
-        # Prefer tenant-scoped user_id; fall back to app-scoped open_id.
-        primary_id = user_id or open_id
+        # Prefer the app-scoped open_id used by Feishu event callbacks.
+        primary_id = open_id or user_id
         # bot/v3/bots/basic_batch only accepts open_id.
         name_lookup_id = open_id if is_bot else (primary_id or union_id)
         display_name = await self._resolve_sender_name_from_api(
